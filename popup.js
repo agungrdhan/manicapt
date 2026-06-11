@@ -127,7 +127,8 @@ document.getElementById('capture').addEventListener('click', () => {
   run(
     { type: 'manicapt:captureAll', captureDelay: setting('captureDelay') },
     (response) => {
-      statusEl.textContent = `${response.stopped ? 'Stopped' : 'Captured'} ${response.captured} / ${response.total}`;
+      const csvNote = response.csvSaved ? ' — CSV saved' : '';
+      statusEl.textContent = `${response.stopped ? 'Stopped' : 'Captured'} ${response.captured} / ${response.total}${csvNote}`;
       if (response.warnings.length) {
         namesEl.textContent = response.warnings.join('\n');
       }

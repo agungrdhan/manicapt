@@ -22,17 +22,21 @@ async function captureWithRetry(windowId) {
   }
 }
 
-// Service workers don't have URL.createObjectURL, so the cropped PNG has
-// to be turned into a data: URL for chrome.downloads. Convert in chunks —
-// String.fromCharCode(...allBytes) overflows the call stack on big images.
-async function blobToDataUrl(blob) {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
+// Service workers don't have URL.createObjectURL, so downloads have to go
+// through data: URLs. Convert in chunks — String.fromCharCode(...allBytes)
+// overflows the call stack on big files.
+function bytesToBase64(bytes) {
   let binary = '';
   const chunkSize = 0x8000;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
-  return 'data:image/png;base64,' + btoa(binary);
+  return btoa(binary);
+}
+
+async function blobToDataUrl(blob) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return 'data:image/png;base64,' + bytesToBase64(bytes);
 }
 
 async function captureAndDownload({ rect, dpr, filename }, windowId) {
@@ -128,7 +132,28 @@ async function captureTallReview({ reviewId, filename, padding }, tab) {
   }
 }
 
+async function downloadCsv({ csv, filename }) {
+  // \uFEFF is the BOM — without it Excel misreads UTF-8 and garbles
+  // Indonesian text and emoji.
+  const bytes = new TextEncoder().encode('\uFEFF' + csv);
+  await chrome.downloads.download({
+    url: 'data:text/csv;charset=utf-8;base64,' + bytesToBase64(bytes),
+    filename,
+    saveAs: false,
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'manicapt:downloadCsv') {
+    downloadCsv(message)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => {
+        console.error('[manicapt bg]', err);
+        sendResponse({ error: err.message });
+      });
+    return true; // keep the message channel open for the async response
+  }
+
   if (message.type === 'manicapt:captureTall') {
     captureTallReview(message, sender.tab)
       .then(() => sendResponse({ ok: true }))

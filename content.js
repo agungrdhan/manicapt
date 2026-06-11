@@ -42,13 +42,263 @@
       .replace(/-+$/, '');
   }
 
-  function businessFolder() {
+  function businessSlug() {
     // The place panel's [role="main"] carries the business name as its
     // aria-label; the visible <h1> is the fallback.
     const main = document.querySelector('div[role="main"][aria-label]');
     const name = main ? main.getAttribute('aria-label') : document.querySelector('h1')?.textContent;
-    const slug = slugify(name);
-    return slug ? `reviews/${slug}` : 'reviews';
+    return slugify(name);
+  }
+
+  // --- Phase 7: structured data extraction ---
+
+  // Review detail metrics ("Jenis pesanan", "Makanan: 5", ...) mapped to
+  // standardized CSV columns. Keys are lowercase visible labels, both
+  // Indonesian and English. Unknown labels land in other_details.
+  const DETAIL_KEYS = {
+    'jenis pesanan': 'service_type',
+    'service': 'service_rating', // English "Service" is ambiguous, see assignDetail
+    'layanan': 'service_rating',
+    'jenis makanan': 'meal_type',
+    'meal type': 'meal_type',
+    'tarif per orang': 'price_per_person',
+    'price per person': 'price_per_person',
+    'makanan': 'food_rating',
+    'food': 'food_rating',
+    'suasana': 'atmosphere_rating',
+    'atmosphere': 'atmosphere_rating',
+    'tingkat kebisingan': 'noise_level',
+    'noise level': 'noise_level',
+    'ukuran grup': 'group_size',
+    'group size': 'group_size',
+    'waktu tunggu': 'wait_time',
+    'wait time': 'wait_time',
+    'batasan diet': 'dietary_restrictions',
+    'dietary restrictions': 'dietary_restrictions',
+    'pilihan menu vegetarian': 'vegetarian_options',
+    'vegetarian offerings': 'vegetarian_options',
+    'jenis tempat duduk': 'seating_type',
+    'seating type': 'seating_type',
+    'rekomendasi hidangan': 'recommended_dishes',
+    'recommended dishes': 'recommended_dishes',
+    'tempat parkir': 'parking_space',
+    'parking space': 'parking_space',
+    'opsi tempat parkir': 'parking_options',
+    'parking options': 'parking_options',
+    'parkir': 'parking',
+    'parking': 'parking',
+    'kesesuaian untuk anak-anak': 'kid_friendliness',
+    'kid-friendliness': 'kid_friendliness',
+    'aksesibilitas kursi roda': 'wheelchair_accessibility',
+    'wheelchair accessibility': 'wheelchair_accessibility',
+  };
+
+  const DETAIL_COLUMNS = [
+    'service_type',
+    'meal_type',
+    'price_per_person',
+    'food_rating',
+    'service_rating',
+    'atmosphere_rating',
+    'noise_level',
+    'group_size',
+    'wait_time',
+    'dietary_restrictions',
+    'vegetarian_options',
+    'seating_type',
+    'recommended_dishes',
+    'parking_space',
+    'parking_options',
+    'parking',
+    'kid_friendliness',
+    'wheelchair_accessibility',
+    'other_details',
+  ];
+
+  function assignDetail(data, other, key, value) {
+    const k = key.toLowerCase().trim();
+    let col = DETAIL_KEYS[k];
+    // English Maps uses "Service" for both the 1-5 sub-rating and the
+    // dine-in/takeaway type — the value's shape tells them apart.
+    if ((k === 'service' || k === 'layanan') && !/^[1-5]$/.test(value.trim())) {
+      col = 'service_type';
+    }
+    if (col) {
+      if (!data[col]) data[col] = value;
+      else if (data[col] !== value) data[col] += ' | ' + value;
+    } else {
+      other.push(`${key}: ${value}`);
+    }
+  }
+
+  // Detail metrics come in two visual shapes: inline ("Makanan: 5") and
+  // key line followed by value line ("Jenis pesanan" / "Makan di tempat").
+  // Parsed from the block's visible text so it survives class renames;
+  // lines belonging to the free-text review/reply are excluded.
+  function extractDetails(el, data, excludeTexts) {
+    const lines = el.innerText.split('\n').map((l) => l.trim()).filter(Boolean);
+    const inFreeText = (line) => excludeTexts.some((t) => t && t.includes(line));
+    const other = [];
+
+    for (let j = 0; j < lines.length; j++) {
+      const line = lines[j];
+      if (line.length > 80 || inFreeText(line)) continue;
+
+      const inline = line.match(/^([^:]{2,40}):\s*(.+)$/);
+      if (inline) {
+        assignDetail(data, other, inline[1], inline[2]);
+        continue;
+      }
+      if (DETAIL_KEYS[line.toLowerCase()] && lines[j + 1] && !inFreeText(lines[j + 1])) {
+        assignDetail(data, other, line, lines[j + 1]);
+        j++; // the next line was consumed as this key's value
+      }
+    }
+
+    if (other.length) data.other_details = other.join(' | ');
+  }
+
+  // Drop the "Tanggapan dari pemilik …" header line and a relative-date
+  // line (at most two lines) from a reply container's text; what's left
+  // is the reply itself.
+  function stripReplyHeader(text) {
+    const HEADER = /^(tanggapan dari pemilik|response from the owner)/i;
+    const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+    let start = 0;
+    while (
+      start < lines.length &&
+      start < 2 &&
+      (HEADER.test(lines[start]) ||
+        (lines[start].length <= 30 && /(lalu|ago)$/i.test(lines[start])))
+    ) {
+      start++;
+    }
+    return lines.slice(start).join('\n');
+  }
+
+  function extractOwnerReply(el) {
+    // Real structure (per DevTools): div.CDe7pd > [header row > exact
+    // "Tanggapan dari pemilik" span + date span, reply div.wiI7pd].
+    // Anchor on the exact header leaf, then climb until stripping the
+    // header/date lines leaves text — that ancestor is the container.
+    // Text-anchored, so it survives Google's class renames.
+    const HEADER = /^(tanggapan dari pemilik|response from the owner)$/i;
+    const headerLeaf = [...el.querySelectorAll('span, div')].find(
+      (e) => e.childElementCount === 0 && HEADER.test(e.textContent.trim()),
+    );
+    if (!headerLeaf) return { root: null, reply: '' };
+
+    let node = headerLeaf.parentElement;
+    while (node && node !== el) {
+      const reply = stripReplyHeader(node.innerText || '');
+      if (reply) return { root: node, reply };
+      node = node.parentElement;
+    }
+    return { root: headerLeaf.parentElement, reply: '' };
+  }
+
+  // Pull the CSV fields out of one review block. A missing field becomes
+  // an empty value plus a console warning — one odd block must never
+  // crash the whole run.
+  function extractReviewData(block, index, imageFile) {
+    const el = block.el;
+    const data = {
+      index,
+      image_file: imageFile,
+      reviewer_name: block.name,
+      rating: '',
+      date: '',
+      review_text: '',
+      owner_reply: '',
+      local_guide: 'no',
+      photo_count: 0,
+    };
+    for (const col of DETAIL_COLUMNS) data[col] = '';
+    const warn = (field) => console.warn(`[manicapt] review ${index}: could not extract ${field}`);
+
+    try {
+      // Rating: read the stars element's aria-label ("5 bintang",
+      // "Bintang 5", "5 stars") — never count star icons visually.
+      const starEl = [...el.querySelectorAll('[aria-label]')].find((e) =>
+        /bintang|star/i.test(e.getAttribute('aria-label')),
+      );
+      const num = starEl && starEl.getAttribute('aria-label').match(/\d+/);
+      if (num) data.rating = Number(num[0]);
+      else warn('rating');
+    } catch (err) {
+      warn('rating');
+    }
+
+    try {
+      // Date: the relative-date span ("2 bulan lalu", "a year ago").
+      // Matched by its trailing word since it has no stable attribute.
+      const dateEl = [...el.querySelectorAll('span')].find(
+        (s) => s.childElementCount === 0 && /^.{0,30}\b(lalu|ago)$/i.test(s.textContent.trim()),
+      );
+      if (dateEl) data.date = dateEl.textContent.trim();
+      else warn('date');
+    } catch (err) {
+      warn('date');
+    }
+
+    try {
+      const owner = extractOwnerReply(el);
+      if (owner.reply) data.owner_reply = owner.reply;
+      else if (owner.root) warn('owner_reply');
+
+      // Review text: .wiI7pd is the only handle Google gives for free-text
+      // bodies (commented fallback class) — a span for the review, a div
+      // for the owner reply, so match the class on any tag and skip hits
+      // inside the owner reply container.
+      const textEls = [...el.querySelectorAll('.wiI7pd')];
+      const reviewTextEl = textEls.find((t) => !owner.root || !owner.root.contains(t));
+      if (reviewTextEl) data.review_text = reviewTextEl.innerText.trim();
+      // No element at all is legitimate: rating-only review.
+
+      extractDetails(el, data, [data.review_text, data.owner_reply]);
+    } catch (err) {
+      warn('review_text/owner_reply/details');
+    }
+
+    try {
+      data.local_guide = /local guide/i.test(el.innerText) ? 'yes' : 'no';
+
+      // Photo thumbnails are the only background-image elements inside a
+      // block (the avatar is an <img>). Counts visible thumbnails; a
+      // "+3" overflow tile still counts as one.
+      data.photo_count = el.querySelectorAll(
+        'button[style*="background-image"], div[style*="background-image"]',
+      ).length;
+    } catch (err) {
+      warn('local_guide/photo_count');
+    }
+
+    return data;
+  }
+
+  function csvEscape(value) {
+    const s = String(value ?? '');
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  function buildCsv(rows) {
+    const columns = [
+      'index',
+      'image_file',
+      'reviewer_name',
+      'rating',
+      'date',
+      'review_text',
+      'owner_reply',
+      'local_guide',
+      'photo_count',
+      ...DETAIL_COLUMNS,
+    ];
+    const lines = [columns.join(',')];
+    for (const row of rows) {
+      lines.push(columns.map((c) => csvEscape(row[c])).join(','));
+    }
+    return lines.join('\r\n'); // CRLF: friendliest line ending for Excel
   }
 
   function findScrollContainer(el) {
@@ -72,7 +322,9 @@
       for (const btn of block.el.querySelectorAll('button')) {
         const jsaction = btn.getAttribute('jsaction') || '';
         const text = btn.textContent.trim().toLowerCase();
-        if (jsaction.includes('review.expandReview') || labels.has(text)) {
+        // 'review.expand' covers both expandReview (review text) and
+        // expandOwnerResponse (truncated owner replies).
+        if (jsaction.includes('review.expand') || labels.has(text)) {
           buttons.push(btn);
         }
       }
@@ -149,10 +401,12 @@
     }
     window.__manicaptOutlined = false;
 
-    const folder = businessFolder();
+    const slug = businessSlug();
+    const folder = slug ? `reviews/${slug}` : 'reviews';
     const dpr = window.devicePixelRatio;
     const pad = Math.max(2, String(blocks.length).length);
     const warnings = [];
+    const rows = [];
     let captured = 0;
 
     window.__manicaptCaptureState = 'running';
@@ -177,7 +431,12 @@
       const r = blocks[i].el.getBoundingClientRect();
       const nameSlug = slugify(blocks[i].name);
       const num = String(i + 1).padStart(pad, '0');
-      const filename = `${folder}/review_${num}${nameSlug ? '_' + nameSlug : ''}.png`;
+      const basename = `review_${num}${nameSlug ? '_' + nameSlug : ''}.png`;
+      const filename = `${folder}/${basename}`;
+
+      // Extract the CSV row while the block is in view and expanded.
+      // image_file is the bare filename since the CSV sits in the same folder.
+      rows.push(extractReviewData(blocks[i], i + 1, basename));
 
       // Blocks that don't comfortably fit the viewport (the panel's
       // floating header eats ~240px) go through the debugger path in the
@@ -237,12 +496,25 @@
     const stopped = window.__manicaptCaptureState === 'stopped';
     window.__manicaptCaptureState = null;
 
+    // Download the CSV for whatever was processed — a stopped run still
+    // gets rows for the reviews it captured.
+    let csvSaved = false;
+    if (rows.length > 0) {
+      const csvResponse = await chrome.runtime.sendMessage({
+        type: 'manicapt:downloadCsv',
+        csv: buildCsv(rows),
+        filename: `${folder}/reviews_${slug || 'export'}.csv`,
+      });
+      if (csvResponse && csvResponse.ok) csvSaved = true;
+      else warnings.push(`CSV: ${csvResponse ? csvResponse.error : 'no response from background'}`);
+    }
+
     if (warnings.length) console.warn('[manicapt] capture warnings:', warnings);
     reportProgress(
       `${stopped ? 'Stopped' : 'Done'} — captured ${captured} / ${blocks.length}`,
       false,
     );
-    return { captured, total: blocks.length, warnings, stopped };
+    return { captured, total: blocks.length, warnings, stopped, csvSaved };
   }
 
   function reportProgress(text, capturing = false) {
