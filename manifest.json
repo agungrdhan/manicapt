@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "ManiCapt",
+  "version": "0.1.0",
+  "description": "Captures screenshots of individual Google Maps reviews.",
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "permissions": ["activeTab", "scripting"]
+}
