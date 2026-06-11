@@ -61,7 +61,84 @@ async function captureAndDownload({ rect, dpr, filename }, windowId) {
   });
 }
 
+// Reviews taller than the viewport can't be photographed with
+// captureVisibleTab. Instead: attach the DevTools protocol, temporarily
+// make the rendering viewport tall enough for the whole block (the
+// reviews panel stretches with it), take one screenshot clipped exactly
+// to the block, then restore everything. Chrome shows a "started
+// debugging" banner while this runs — that's expected.
+async function captureTallReview({ reviewId, filename, padding }, tab) {
+  const target = { tabId: tab.id };
+  await chrome.debugger.attach(target, '1.3');
+  try {
+    // First pass: how tall is the block, really?
+    const probe = await chrome.tabs.sendMessage(tab.id, {
+      type: 'manicapt:measureReview',
+      reviewId,
+    });
+    if (!probe || probe.error) {
+      throw new Error(probe ? probe.error : 'no response measuring the review');
+    }
+
+    // +300 leaves room for the panel's sticky header; 8000px caps memory
+    // use (a review taller than that gets cut — never seen one).
+    const neededHeight = Math.min(Math.ceil(probe.height + padding * 2 + 300), 8000);
+    await chrome.debugger.sendCommand(target, 'Emulation.setDeviceMetricsOverride', {
+      width: probe.viewportWidth,
+      height: neededHeight,
+      deviceScaleFactor: 0, // 0 = keep the display's real scale factor
+      mobile: false,
+    });
+
+    // Second pass: re-position and re-measure under the taller viewport,
+    // since the override relayouts the page.
+    const m = await chrome.tabs.sendMessage(tab.id, {
+      type: 'manicapt:measureReview',
+      reviewId,
+    });
+    if (!m || m.error) {
+      throw new Error(m ? m.error : 'no response re-measuring the review');
+    }
+
+    const y = Math.max(m.top - padding, 0);
+    const shot = await chrome.debugger.sendCommand(target, 'Page.captureScreenshot', {
+      format: 'png',
+      clip: {
+        x: Math.max(m.left, 0),
+        y,
+        width: m.width,
+        height: Math.min(m.height + padding * 2, neededHeight - y),
+        scale: m.dpr, // output in physical pixels, same sharpness as the normal path
+      },
+    });
+
+    await chrome.downloads.download({
+      url: 'data:image/png;base64,' + shot.data,
+      filename,
+      saveAs: false,
+    });
+  } finally {
+    // Always restore the real viewport and remove the banner, even on error.
+    try {
+      await chrome.debugger.sendCommand(target, 'Emulation.clearDeviceMetricsOverride');
+    } catch (e) { /* already detached or tab gone */ }
+    try {
+      await chrome.debugger.detach(target);
+    } catch (e) { /* already detached */ }
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message.type === 'manicapt:captureTall') {
+    captureTallReview(message, sender.tab)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => {
+        console.error('[manicapt bg]', err);
+        sendResponse({ error: err.message });
+      });
+    return true; // keep the message channel open for the async response
+  }
+
   if (message.type === 'manicapt:capture') {
     captureAndDownload(message, sender.tab.windowId)
       .then(() => sendResponse({ ok: true }))

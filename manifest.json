@@ -9,7 +9,7 @@
   "background": {
     "service_worker": "background.js"
   },
-  "permissions": ["activeTab", "scripting", "downloads", "tabs"],
+  "permissions": ["activeTab", "scripting", "downloads", "tabs", "debugger"],
   "host_permissions": [
     "https://www.google.com/*",
     "https://www.google.co.id/*"

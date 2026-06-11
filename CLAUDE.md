@@ -7,69 +7,91 @@ A Chrome extension (Manifest V3, plain JavaScript, **no build step, no framework
 The user (me) manually navigates to a business page on Google Maps and opens the Reviews ("Ulasan") tab. The extension then automates the tedious part:
 
 1. Finds every review block in the reviews panel.
-2. Auto-scrolls the panel to lazy-load all reviews.
-3. Expands every truncated review by clicking its "Selengkapnya" / "More" / "Lainnya" button.
-4. Captures each review block as its own cropped PNG screenshot.
-5. Downloads the images as `review_01.png`, `review_02.png`, etc.
+2. Auto-scrolls the panel to lazy-load all reviews, expanding truncated reviews ("Selengkapnya" / "Lainnya" / "More") as it goes — one combined action.
+3. Captures each review block as its own cropped PNG screenshot (including reviews taller than the viewport, in one piece).
+4. Downloads the images as `review_01.png`, `review_02.png`, etc.
+5. Extracts each review's structured data (name, rating, date, full text, owner reply) from the DOM and downloads a `reviews.csv` — one row per review, linked to its image filename. *(Phase 7, not built yet)*
 
 The UI language of my Google Maps is Indonesian, but the tool must work for both Indonesian and English UI labels.
 
 ## Why a Chrome extension (design constraints — do not change these)
 
-- It must run inside my real, logged-in browser session. No headless browsers, no Playwright/Puppeteer, no automation that Google could fingerprint as a bot.
-- Screenshots must be **real pixels from the rendered page** (via `chrome.tabs.captureVisibleTab`), NOT a DOM re-render. Never use html2canvas or similar libraries — they mangle Google's styling.
+- It must run inside my real, logged-in browser session. No headless browsers, no Playwright/Puppeteer, no automation that Google could fingerprint as a bot. (The `chrome.debugger` tall-capture path is an accepted exception: it briefly shows Chrome's "started debugging" banner but stays inside my real session.)
+- Screenshots must be **real pixels from the rendered page** (via `chrome.tabs.captureVisibleTab`, or a DevTools-protocol screenshot for tall reviews), NOT a DOM re-render. Never use html2canvas or similar libraries — they mangle Google's styling.
 - Plain JS only. I want to read and tweak every file myself. I am a beginner-to-junior programmer, so keep code simple, well-commented, and explain what each part does when you write it.
 
 ## File structure
 
 ```
-review-capturer/
+manicapt/
 ├── manifest.json      # MV3 manifest
-├── popup.html         # Minimal UI: status text + "Capture all reviews" button
-├── popup.js           # UI logic; orchestrates via messages
-├── background.js      # Service worker: captureVisibleTab + crop + download
+├── popup.html         # Minimal UI: action buttons + status text + pause/stop controls
+├── popup.js           # UI logic; injects content.js and orchestrates via messages
+├── background.js      # Service worker: capture + crop + download (normal & tall paths)
 └── content.js         # Injected into Google Maps: DOM work (find, scroll, expand, measure)
 ```
 
 ## Key technical knowledge (use this, don't rediscover it)
 
+### Content script injection (lesson learned the hard way)
+- There is **no declared `content_scripts` entry** in the manifest. The popup injects `content.js` fresh from disk via `chrome.scripting.executeScript` on **every** click. Reason: declared content scripts freeze at page-load time, so after editing files the tab runs stale code while the popup runs new code — this produced confusing "undefined response" bugs during development. Do not reintroduce declared content scripts.
+- `content.js` is wrapped in an IIFE (re-evaluation in the shared isolated world must not collide on top-level `const`) and swaps its previous message handler via `window.__manicaptHandler` instead of guarding with a boolean (booleans survive extension reloads and block re-registration).
+- Message types are namespaced (`manicapt:*`) so stale listeners from old script copies ignore them.
+- Async `sendResponse` requires `return true` from the listener — forgetting it makes the sender resolve `undefined`.
+
 ### Targeting review blocks
-- Each review block on Google Maps carries a `data-review-id` attribute. Use `[data-review-id]` as the primary selector. Do NOT rely on Google's obfuscated class names (like `jftiEf`) as the main anchor — they change between deployments. Class names may be used only as fallbacks.
-- Some DOM layouts nest two elements with the same `data-review-id` — deduplicate by ID and pick the outermost element that contains the full visual block (avatar, name, stars, text).
+- Each review block is a `<div>` carrying **both** `data-review-id` and `aria-label` (the aria-label is the reviewer's display name — free data for filenames/CSV). Selector: `div[data-review-id][aria-label]`.
+- Child elements (e.g. the ⋮ menu button) can repeat the same `data-review-id` — deduplicate by ID and keep only the outermost element (one whose ancestors have no `data-review-id`).
+- Do NOT rely on Google's obfuscated class names (like `jftiEf`) as the main anchor — they change between deployments. Class names may be used only as commented fallbacks.
 
 ### The scrollable reviews panel
-- Reviews live inside a scrollable `<div>` panel (the left-side feed on desktop Maps), NOT the window. Find the scrollable ancestor of the review blocks (an element with `scrollHeight > clientHeight`, often `[role="main"]` descendant).
-- Lazy loading: scroll the panel to the bottom repeatedly (`panel.scrollTop = panel.scrollHeight`), wait ~800ms, re-count `[data-review-id]` elements. Stop when the count is stable across 2–3 consecutive attempts, or when a user-configurable max (default: all loaded reviews) is reached.
+- Reviews live inside a scrollable `<div>` panel (the left-side feed on desktop Maps), NOT the window. Find it by walking up from a review block to the first ancestor with computed `overflow-y: auto|scroll` and `scrollHeight > clientHeight`.
+- Lazy loading: scroll the panel to the bottom repeatedly (`panel.scrollTop = panel.scrollHeight`), wait ~800ms, re-count review blocks. Stop when the count is stable across **5** consecutive attempts (~4s — 2–3 proved too trigger-happy on slow loads), with a 1000-iteration safety cap.
+- **Expansion happens during the scroll loop** ("Load & expand reviews" button): while waiting for each batch, click the expand buttons already in the DOM, tracked in a `Set` so no button is ever clicked twice (some toggle back to collapsed). A final sweep catches stragglers from the last batch.
 
 ### Expanding truncated reviews
-- Truncated reviews contain an expand button. Match it inside each block by:
-  - `button` whose visible text is "Selengkapnya", "Lainnya", or "More", OR
-  - `button[aria-label]` containing "See more" / "Selengkapnya" / "Lainnya", OR
-  - the known fallback class `button.w8nwRe`.
-- Keep the label list easy to extend (a single array of strings like `["Selengkapnya", "Lainnya", "More", "See more"]`) so new labels can be added in one place.
-- Click each one, wait ~150–300ms between clicks. After expanding, the block's height changes — always re-measure `getBoundingClientRect()` AFTER all expansions, at capture time.
+- Primary match: `button` whose `jsaction` contains `review.expandReview` (Google's own handler hook, language-independent).
+- Fallback: button label in `["lainnya", "selengkapnya", "more", "see more"]` (lowercase-trimmed match; keep this list easy to extend).
+- Search only **inside** review blocks, so other "Lainnya" UI on the page (menus, filter chips) is never clicked.
+- After expanding, block heights change — always re-measure `getBoundingClientRect()` at capture time, never earlier.
 
 ### Capturing (the critical part)
 - `chrome.tabs.captureVisibleTab()` can only be called from the **background service worker or popup**, NEVER from the content script. Architecture:
-  1. `content.js` scrolls a review block into view (`block.scrollIntoView({block: "center"})`), waits ~400ms for rendering, measures `getBoundingClientRect()`, and sends `{rect, devicePixelRatio, index, reviewerName}` to `background.js` via `chrome.runtime.sendMessage`.
-  2. `background.js` calls `captureVisibleTab({format: "png"})`, draws the data URL onto an `OffscreenCanvas`, and crops to the rect. **Multiply all rect coordinates and dimensions by `devicePixelRatio`** — forgetting this produces misaligned crops on scaled displays.
-  3. `background.js` converts the cropped canvas to a data URL and downloads via `chrome.downloads.download()` into a subfolder, e.g. `reviews/<business-name>/review_01.png`.
-- **Rate limit:** Chrome throttles `captureVisibleTab` (roughly 2 calls/second). Add a delay of at least ~600ms between captures, and handle the "exceeds MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND" error by waiting and retrying once.
-- Tall reviews: if an expanded block is taller than the viewport, v1 should capture what fits and log a warning with the review index. Viewport-slicing + stitching is a later phase, not v1.
+  1. `content.js` clears the red debug outlines, scrolls a review block into view (`scrollIntoView({block: "center"})`), waits ~400ms for rendering, measures `getBoundingClientRect()`, pads it ±12px vertically (`CAPTURE_PADDING` — breathing room; the inter-review spacer is 16px so this stays in whitespace), clamps to the viewport, and sends `{rect, dpr, filename}` to `background.js`.
+  2. `background.js` calls `captureVisibleTab({format: "png"})`, draws onto an `OffscreenCanvas`, and crops to the rect. **Multiply all rect coordinates and dimensions by `devicePixelRatio`** — forgetting this produces misaligned crops on scaled displays.
+  3. Service workers have no `URL.createObjectURL` — convert the cropped blob to a base64 data URL in chunks (spreading a whole Uint8Array into `String.fromCharCode` overflows the call stack), then `chrome.downloads.download()` into `reviews/`.
+- **Rate limit:** Chrome throttles `captureVisibleTab` to ~2 calls/second. The content script sleeps 650ms between blocks; the background additionally catches `MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND`, waits 1s, and retries once.
+- **Tall reviews** (block + padding > viewport − 240px, the floating panel header zone): captured in **one piece** via `chrome.debugger` — attach, `Emulation.setDeviceMetricsOverride` to a viewport tall enough for the whole block (cap 8000px), re-measure, `Page.captureScreenshot` clipped to the block at `scale: dpr`, then restore and detach. No stitching needed. On any failure it falls back to capturing the visible part and adds a warning. Expect the "started debugging" banner and a visible page jump during these.
+- **Pause / Resume / Stop:** the popup sends `manicapt:captureControl`; the capture loop checks `window.__manicaptCaptureState` between blocks (≤ ~1s latency). State lives in the page, so controls survive the popup closing and reopening. A stopped run keeps everything already downloaded.
 
 ### Manifest essentials
 - `"manifest_version": 3`
-- Permissions: `"activeTab"`, `"scripting"`, `"downloads"`, `"tabs"`
-- Host permissions: `"https://www.google.com/*"` (Maps lives under google.com/maps; also include regional domains pattern if needed later)
-- Content script matched to `https://www.google.com/maps/*`
+- Permissions: `"activeTab"`, `"scripting"`, `"downloads"`, `"tabs"`, `"debugger"`
+- Host permissions: `"https://www.google.com/*"`, `"https://www.google.co.id/*"` (add regional domains as needed)
 - `background.service_worker: "background.js"`
+- No `content_scripts` entry — see "Content script injection" above.
+
+### Data extraction (Phase 7)
+- Extract these fields from each review block's DOM, in this column order:
+  1. `index` — capture order number (matches the image filename number).
+  2. `image_file` — the PNG filename for this review (links spreadsheet rows to screenshots).
+  3. `reviewer_name` — visible reviewer display name (already available: the block's `aria-label`).
+  4. `rating` — numeric 1–5. Do NOT try to count star icons visually; read the rating element's `aria-label` (e.g. "5 bintang", "Bintang 5", "5 stars") and parse the number from it.
+  5. `date` — the relative date text exactly as shown (e.g. "2 bulan lalu", "a year ago"). Do not attempt to convert to absolute dates in v1.
+  6. `review_text` — the FULL expanded review text (extraction must run after expansion). Empty string if the review is rating-only.
+  7. `owner_reply` — text of the owner's response ("Tanggapan dari pemilik") if present, else empty.
+  8. `local_guide` — "yes"/"no" if the reviewer shows a Local Guide badge.
+  9. `photo_count` — number of photos attached to the review (0 if none).
+- Selector strategy: same philosophy as review blocks — prefer stable attributes (`aria-label`, `data-*`) over obfuscated class names; class names only as commented fallbacks.
+- CSV details: UTF-8 with BOM (so Excel renders Indonesian text and emoji correctly), proper escaping of commas/quotes/newlines inside review text, header row included. Filename: `reviews_<business-name-slug>.csv`, downloaded into the same subfolder as the images.
+- If a field can't be found for a block, write an empty value and log a console warning with the review index — never crash the whole run over one bad block.
 
 ## UX behavior
 
-- Popup shows: number of review blocks currently detected, a "Scan & highlight" button (draws/removes a red outline on each detected block — my visual confirmation step), and a "Capture all" button.
-- During capture: show progress in the popup ("Capturing 7 / 32…"). Content script may also show a small floating progress badge on the page.
-- Filenames: `review_<NN>_<reviewer-name-slug>.png` (sanitize the name: lowercase, ASCII, dashes, max ~30 chars; fall back to index only).
-- If the user is not on a Google Maps page, the popup says so instead of failing silently.
+- Current popup: **Find reviews** (count + names list + red outlines — visual confirmation), **Load & expand reviews** (combined scroll + expand with live progress), **Capture all** (live "Capturing 7 / 32…" progress; Pause/Resume and Stop buttons appear while running).
+- Outlines are drawn by "Find reviews" and automatically cleared before capturing so they never appear in screenshots. (A true outline *toggle* is Phase 6 polish.)
+- Errors surface in the popup with real messages (page-side exceptions are caught and forwarded) — never fail silently, including the "not on a Maps page" case.
+- Planned for Phase 6: filenames `review_<NN>_<reviewer-name-slug>.png` (sanitize: lowercase, ASCII, dashes, max ~30 chars; fall back to index only), business-name subfolder, delay tuning controls.
 
 ## Workflow rules (important — follow these every session)
 
@@ -81,16 +103,16 @@ review-capturer/
 
 ## Build phases
 
-- **Phase 1 — Skeleton.** manifest.json + popup + content script + background worker. Popup button sends a ping; content script replies and logs "connected" in the page console. Test: see the log on a Maps page.
-- **Phase 2 — Detect & highlight.** Find `[data-review-id]` blocks (deduplicated), show count in popup, toggle red outlines. Test: outlines wrap each full review correctly.
-- **Phase 3 — Auto-scroll.** Scroll the reviews panel until the count stabilizes; popup shows live count. Test: count matches the business's review total (or grows substantially).
-- **Phase 4 — Expand all.** Click every expand button (Selengkapnya / Lainnya / More) with delays. Test: no truncated reviews remain visible.
-- **Phase 5 — Capture loop.** Per-block scroll-into-view → measure → captureVisibleTab → crop (devicePixelRatio-aware) → download with progress. Test: PNGs in Downloads match each review block exactly, full expanded text included.
-- **Phase 6 — Polish.** Filename slugs, business-name subfolder, error handling, retry on rate limit, "not on Maps" guard, small delay tuning controls in the popup.
+- **Phase 1 — Skeleton.** ✅ Done. Popup pings, content script replies, "connected" logged.
+- **Phase 2 — Detect & highlight.** ✅ Done. `div[data-review-id][aria-label]` blocks, deduplicated, count + reviewer names in popup, red outlines.
+- **Phase 3 — Auto-scroll.** ✅ Done. Panel scrolls until count stable; live count in popup.
+- **Phase 4 — Expand all.** ✅ Done, and later merged into Phase 3's loop (one "Load & expand reviews" button).
+- **Phase 5 — Capture loop.** ✅ Done. Scroll-into-view → measure (±12px padding) → capture → dpr-aware crop → download with progress. Plus: Pause/Resume/Stop controls and one-piece tall-review capture via `chrome.debugger`.
+- **Phase 6 — Polish.** Filename slugs, business-name subfolder, "not on Maps" guard polish, outline toggle, delay tuning controls in the popup.
+- **Phase 7 — Data extraction & CSV export.** While iterating the review blocks (during the capture loop, after expansion), also extract structured data from each block's DOM and download a `reviews.csv` at the end. See the "Data extraction" section above for field details. Test: open the CSV in Excel/Google Sheets — one row per review, fields match the screenshots, special characters (commas, quotes, newlines, emoji) intact.
 
 ## Out of scope (do not build unless I ask)
 
 - Automating the Google search / navigation to the business page (I do that manually on purpose).
 - Headless or background operation.
-- Stitching captures for reviews taller than the viewport (note it, skip it).
 - Uploading images anywhere; local downloads only.

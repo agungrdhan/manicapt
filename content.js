@@ -3,6 +3,10 @@
 // world), and the handler swap below replaces whatever an older copy of
 // this script registered.
 (() => {
+  // Breathing room (CSS px) above and below each review in the crop, so
+  // the screenshot doesn't cut right at the text edges.
+  const CAPTURE_PADDING = 12;
+
   function findReviewBlocks() {
     // The review container is a <div> carrying both data-review-id and
     // aria-label (the reviewer's name). Child elements (e.g. the "more
@@ -55,27 +59,6 @@
     return buttons;
   }
 
-  async function expandAllReviews(reportProgress) {
-    const clicked = new Set();
-
-    // Multiple passes in case expanding reveals more buttons; the Set
-    // makes sure a button that sticks around is never clicked twice
-    // (in case it toggles back to collapsed).
-    for (let pass = 0; pass < 3; pass++) {
-      const buttons = findExpandButtons().filter((btn) => !clicked.has(btn));
-      if (buttons.length === 0) break;
-
-      for (const btn of buttons) {
-        btn.click();
-        clicked.add(btn);
-      }
-      reportProgress(`Expanding… ${clicked.size} so far`);
-      await sleep(400);
-    }
-
-    return clicked.size;
-  }
-
   async function loadAllReviews(reportProgress) {
     const blocks = findReviewBlocks();
     if (blocks.length === 0) {
@@ -86,12 +69,26 @@
       throw new Error('Could not find the scrollable review panel.');
     }
 
+    // Expand-as-we-go: while waiting for the next batch of reviews to
+    // load, click "Lainnya" on the ones already in the DOM. The Set makes
+    // sure a button is never clicked twice (in case it toggles back).
+    const clicked = new Set();
+    const expandNew = () => {
+      for (const btn of findExpandButtons()) {
+        if (!clicked.has(btn)) {
+          btn.click();
+          clicked.add(btn);
+        }
+      }
+    };
+
     let count = blocks.length;
     let stagnant = 0;
 
     // Stop after ~4s without growth (5 checks x 800ms); the iteration cap
     // is a safety net so a page with thousands of reviews can't run forever.
     for (let i = 0; i < 1000 && stagnant < 5; i++) {
+      expandNew();
       panel.scrollTop = panel.scrollHeight;
       await sleep(800);
 
@@ -102,10 +99,15 @@
       } else {
         stagnant++;
       }
-      reportProgress(`Loading… ${count} reviews so far`);
+      reportProgress(`Loading… ${count} reviews, ${clicked.size} expanded`);
     }
 
-    return count;
+    // Final sweep for buttons that arrived with the last batch.
+    expandNew();
+    await sleep(400);
+    expandNew();
+
+    return { count, expanded: clicked.size };
   }
 
   async function captureAllReviews(reportProgress) {
@@ -125,34 +127,72 @@
     const warnings = [];
     let captured = 0;
 
+    window.__manicaptCaptureState = 'running';
+
     for (let i = 0; i < blocks.length; i++) {
-      reportProgress(`Capturing ${i + 1} / ${blocks.length}…`);
+      // Pause/stop are set by the popup via 'manicapt:captureControl';
+      // checked between blocks, so reacting can take up to ~1s.
+      if (window.__manicaptCaptureState === 'paused') {
+        reportProgress(`Paused — ${captured} / ${blocks.length} captured`, true);
+        while (window.__manicaptCaptureState === 'paused') {
+          await sleep(300);
+        }
+      }
+      if (window.__manicaptCaptureState === 'stopped') break;
+
+      reportProgress(`Capturing ${i + 1} / ${blocks.length}…`, true);
 
       blocks[i].el.scrollIntoView({ block: 'center' });
       await sleep(400); // let the panel finish rendering before measuring
 
-      // Measure at capture time — heights changed after expansion. Clamp
-      // to the viewport: a block taller than the window can only have its
-      // visible part captured (stitching is out of scope for v1).
+      // Measure at capture time — heights changed after expansion.
       const r = blocks[i].el.getBoundingClientRect();
-      const x = Math.max(r.left, 0);
-      const y = Math.max(r.top, 0);
-      const width = Math.min(r.right, window.innerWidth) - x;
-      const height = Math.min(r.bottom, window.innerHeight) - y;
+      const filename = `reviews/review_${String(i + 1).padStart(pad, '0')}.png`;
+
+      // Blocks that don't comfortably fit the viewport (the panel's
+      // floating header eats ~240px) go through the debugger path in the
+      // background worker, which captures the whole block in one shot.
+      if (r.height + 2 * CAPTURE_PADDING > window.innerHeight - 240) {
+        reportProgress(`Capturing ${i + 1} / ${blocks.length} (tall review)…`, true);
+        const tallResponse = await chrome.runtime.sendMessage({
+          type: 'manicapt:captureTall',
+          reviewId: blocks[i].id,
+          filename,
+          padding: CAPTURE_PADDING,
+        });
+
+        if (tallResponse && tallResponse.ok) {
+          captured++;
+          await sleep(650);
+          continue;
+        }
+        // Fall through to the normal path: capture the visible part
+        // rather than losing the review entirely.
+        warnings.push(
+          `review ${i + 1}: tall capture failed (${tallResponse ? tallResponse.error : 'no response'}) — captured visible part only`,
+        );
+        blocks[i].el.scrollIntoView({ block: 'center' });
+        await sleep(400);
+      }
+
+      // Normal path: re-measure (the tall fallback may have re-scrolled),
+      // pad top/bottom for breathing room, then clamp to the viewport.
+      const n = blocks[i].el.getBoundingClientRect();
+      const x = Math.max(n.left, 0);
+      const y = Math.max(n.top - CAPTURE_PADDING, 0);
+      const width = Math.min(n.right, window.innerWidth) - x;
+      const height = Math.min(n.bottom + CAPTURE_PADDING, window.innerHeight) - y;
 
       if (width <= 0 || height <= 0) {
         warnings.push(`review ${i + 1}: not visible after scroll — skipped`);
         continue;
-      }
-      if (height < r.height - 1) {
-        warnings.push(`review ${i + 1}: taller than the viewport — captured visible part only`);
       }
 
       const response = await chrome.runtime.sendMessage({
         type: 'manicapt:capture',
         rect: { x, y, width, height },
         dpr,
-        filename: `reviews/review_${String(i + 1).padStart(pad, '0')}.png`,
+        filename,
       });
 
       if (response && response.ok) {
@@ -164,13 +204,21 @@
       await sleep(650); // stay under captureVisibleTab's ~2 calls/second limit
     }
 
+    const stopped = window.__manicaptCaptureState === 'stopped';
+    window.__manicaptCaptureState = null;
+
     if (warnings.length) console.warn('[manicapt] capture warnings:', warnings);
-    return { captured, total: blocks.length, warnings };
+    reportProgress(
+      `${stopped ? 'Stopped' : 'Done'} — captured ${captured} / ${blocks.length}`,
+      false,
+    );
+    return { captured, total: blocks.length, warnings, stopped };
   }
 
-  function reportProgress(text) {
-    // The popup may be closed mid-run; dropped messages are fine.
-    chrome.runtime.sendMessage({ type: 'manicapt:progress', text }).catch(() => {});
+  function reportProgress(text, capturing = false) {
+    // The popup may be closed mid-run; dropped messages are fine. The
+    // `capturing` flag tells the popup whether to show pause/stop buttons.
+    chrome.runtime.sendMessage({ type: 'manicapt:progress', text, capturing }).catch(() => {});
   }
 
   function handleMessage(message, sender, sendResponse) {
@@ -197,9 +245,9 @@
       window.__manicaptScrolling = true;
 
       loadAllReviews(reportProgress)
-        .then((count) => {
-          console.log(`[manicapt] finished loading, ${count} reviews`);
-          sendResponse({ count });
+        .then((result) => {
+          console.log(`[manicapt] finished loading: ${result.count} reviews, ${result.expanded} expanded`);
+          sendResponse(result);
         })
         .catch((err) => {
           console.error('[manicapt]', err);
@@ -233,17 +281,41 @@
       return true; // keep the message channel open for the async response
     }
 
-    if (message.type === 'manicapt:expandAll') {
-      expandAllReviews(reportProgress)
-        .then((clicked) => {
-          console.log(`[manicapt] expanded ${clicked} reviews`);
-          sendResponse({ clicked });
-        })
-        .catch((err) => {
-          console.error('[manicapt]', err);
-          sendResponse({ error: err.message });
+    if (message.type === 'manicapt:measureReview') {
+      // Called by the background worker during a tall capture: position
+      // the block and report where it is. Runs twice per tall review —
+      // once at normal size, once after the viewport override.
+      (async () => {
+        const block = findReviewBlocks().find((b) => b.id === message.reviewId);
+        if (!block) {
+          sendResponse({ error: `review ${message.reviewId} not found` });
+          return;
+        }
+        block.el.scrollIntoView({ block: 'center' });
+        await sleep(500); // viewport override relayouts take a moment
+        const r = block.el.getBoundingClientRect();
+        sendResponse({
+          left: r.left,
+          top: r.top,
+          width: r.width,
+          height: r.height,
+          viewportWidth: window.innerWidth,
+          dpr: window.devicePixelRatio,
         });
+      })();
       return true; // keep the message channel open for the async response
+    }
+
+    if (message.type === 'manicapt:captureControl') {
+      if (!window.__manicaptCapturing) {
+        sendResponse({ error: 'No capture in progress.' });
+        return;
+      }
+      if (message.action === 'pause') window.__manicaptCaptureState = 'paused';
+      if (message.action === 'resume') window.__manicaptCaptureState = 'running';
+      if (message.action === 'stop') window.__manicaptCaptureState = 'stopped';
+      sendResponse({ ok: true });
+      return;
     }
   }
 
