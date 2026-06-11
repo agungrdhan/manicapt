@@ -30,6 +30,27 @@
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  // "Gebby Levin!" -> "gebby-levin", for safe filename parts. Returns ''
+  // for names with no usable characters (the caller falls back to index only).
+  function slugify(text, maxLen = 30) {
+    return (text || '')
+      .toLowerCase()
+      .normalize('NFKD') // split accented letters into letter + accent
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, maxLen)
+      .replace(/-+$/, '');
+  }
+
+  function businessFolder() {
+    // The place panel's [role="main"] carries the business name as its
+    // aria-label; the visible <h1> is the fallback.
+    const main = document.querySelector('div[role="main"][aria-label]');
+    const name = main ? main.getAttribute('aria-label') : document.querySelector('h1')?.textContent;
+    const slug = slugify(name);
+    return slug ? `reviews/${slug}` : 'reviews';
+  }
+
   function findScrollContainer(el) {
     let node = el.parentElement;
     while (node) {
@@ -59,7 +80,8 @@
     return buttons;
   }
 
-  async function loadAllReviews(reportProgress) {
+  async function loadAllReviews(reportProgress, scrollWait) {
+    const wait = Number(scrollWait) || 800;
     const blocks = findReviewBlocks();
     if (blocks.length === 0) {
       throw new Error('No review blocks on the page — open the Ulasan tab first.');
@@ -85,12 +107,13 @@
     let count = blocks.length;
     let stagnant = 0;
 
-    // Stop after ~4s without growth (5 checks x 800ms); the iteration cap
-    // is a safety net so a page with thousands of reviews can't run forever.
+    // Stop after 5 checks without growth (~4s at the default wait); the
+    // iteration cap is a safety net so a page with thousands of reviews
+    // can't run forever.
     for (let i = 0; i < 1000 && stagnant < 5; i++) {
       expandNew();
       panel.scrollTop = panel.scrollHeight;
-      await sleep(800);
+      await sleep(wait);
 
       const newCount = findReviewBlocks().length;
       if (newCount > count) {
@@ -110,7 +133,10 @@
     return { count, expanded: clicked.size };
   }
 
-  async function captureAllReviews(reportProgress) {
+  async function captureAllReviews(reportProgress, captureDelay) {
+    // Floor of 300ms even if the user tunes lower — below that the
+    // captureVisibleTab throttle rejects most calls.
+    const delay = Math.max(Number(captureDelay) || 650, 300);
     const blocks = findReviewBlocks();
     if (blocks.length === 0) {
       throw new Error('No review blocks on the page — open the Ulasan tab first.');
@@ -121,7 +147,9 @@
     for (const block of blocks) {
       block.el.style.outline = '';
     }
+    window.__manicaptOutlined = false;
 
+    const folder = businessFolder();
     const dpr = window.devicePixelRatio;
     const pad = Math.max(2, String(blocks.length).length);
     const warnings = [];
@@ -147,7 +175,9 @@
 
       // Measure at capture time — heights changed after expansion.
       const r = blocks[i].el.getBoundingClientRect();
-      const filename = `reviews/review_${String(i + 1).padStart(pad, '0')}.png`;
+      const nameSlug = slugify(blocks[i].name);
+      const num = String(i + 1).padStart(pad, '0');
+      const filename = `${folder}/review_${num}${nameSlug ? '_' + nameSlug : ''}.png`;
 
       // Blocks that don't comfortably fit the viewport (the panel's
       // floating header eats ~240px) go through the debugger path in the
@@ -163,7 +193,7 @@
 
         if (tallResponse && tallResponse.ok) {
           captured++;
-          await sleep(650);
+          await sleep(delay);
           continue;
         }
         // Fall through to the normal path: capture the visible part
@@ -201,7 +231,7 @@
         warnings.push(`review ${i + 1}: ${response ? response.error : 'no response from background'}`);
       }
 
-      await sleep(650); // stay under captureVisibleTab's ~2 calls/second limit
+      await sleep(delay); // stay under captureVisibleTab's ~2 calls/second limit
     }
 
     const stopped = window.__manicaptCaptureState === 'stopped';
@@ -225,11 +255,14 @@
     if (message.type === 'manicapt:findReviews') {
       try {
         const blocks = findReviewBlocks();
+        // Toggle: first click outlines, second click clears.
+        const outlined = !window.__manicaptOutlined;
         for (const block of blocks) {
-          block.el.style.outline = '2px solid red';
+          block.el.style.outline = outlined ? '2px solid red' : '';
         }
+        window.__manicaptOutlined = outlined;
         console.log(`[manicapt] found ${blocks.length} review blocks:`, blocks.map(b => b.name));
-        sendResponse({ count: blocks.length, names: blocks.map(b => b.name) });
+        sendResponse({ count: blocks.length, names: blocks.map(b => b.name), outlined });
       } catch (err) {
         console.error('[manicapt]', err);
         sendResponse({ error: err.message });
@@ -244,7 +277,7 @@
       }
       window.__manicaptScrolling = true;
 
-      loadAllReviews(reportProgress)
+      loadAllReviews(reportProgress, message.scrollWait)
         .then((result) => {
           console.log(`[manicapt] finished loading: ${result.count} reviews, ${result.expanded} expanded`);
           sendResponse(result);
@@ -266,7 +299,7 @@
       }
       window.__manicaptCapturing = true;
 
-      captureAllReviews(reportProgress)
+      captureAllReviews(reportProgress, message.captureDelay)
         .then((result) => {
           console.log(`[manicapt] captured ${result.captured} / ${result.total}`);
           sendResponse(result);

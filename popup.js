@@ -6,14 +6,43 @@ const mainButtons = ['find', 'loadAll', 'capture'].map((id) => document.getEleme
 
 let paused = false;
 
-async function activeTabId() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  return tab.id;
+// --- tunable delays, persisted across popup openings ---
+
+const DEFAULTS = { scrollWait: 800, captureDelay: 650 };
+const settingInputs = {
+  scrollWait: document.getElementById('scrollWait'),
+  captureDelay: document.getElementById('captureDelay'),
+};
+
+chrome.storage.local.get(DEFAULTS).then((saved) => {
+  for (const [key, input] of Object.entries(settingInputs)) {
+    input.value = saved[key];
+  }
+});
+
+for (const [key, input] of Object.entries(settingInputs)) {
+  input.addEventListener('change', () => {
+    chrome.storage.local.set({ [key]: Number(input.value) || DEFAULTS[key] });
+  });
 }
 
-async function injectAndSend(type) {
-  const tabId = await activeTabId();
+function setting(key) {
+  return Number(settingInputs[key].value) || DEFAULTS[key];
+}
 
+// --- talking to the page ---
+
+async function activeTab() {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  return tab;
+}
+
+async function injectAndSend(message) {
+  const tab = await activeTab();
+
+  if (!/^https:\/\/www\.google\.[a-z.]+\/maps\//.test(tab.url || '')) {
+    throw new Error('This is not a Google Maps page — open a business and its Ulasan tab first.');
+  }
   if (!chrome.scripting) {
     throw new Error('Reload the extension at chrome://extensions — its manifest changed.');
   }
@@ -22,21 +51,21 @@ async function injectAndSend(type) {
   // of content.js; the script replaces its own old handler, so repeat
   // injection is safe.
   await chrome.scripting.executeScript({
-    target: { tabId },
+    target: { tabId: tab.id },
     files: ['content.js'],
   });
 
-  const response = await chrome.tabs.sendMessage(tabId, { type });
+  const response = await chrome.tabs.sendMessage(tab.id, message);
   if (!response) throw new Error('Content script gave no response — check the page console.');
   if (response.error) throw new Error(`Page error: ${response.error}`);
   return response;
 }
 
-async function run(type, handler) {
+async function run(message, handler) {
   namesEl.textContent = '';
   mainButtons.forEach((b) => (b.disabled = true));
   try {
-    handler(await injectAndSend(type));
+    handler(await injectAndSend(message));
   } catch (err) {
     statusEl.textContent = err.message;
   } finally {
@@ -57,7 +86,7 @@ function showControls(visible) {
 // so no injection here — just a direct message.
 async function sendControl(action) {
   try {
-    const response = await chrome.tabs.sendMessage(await activeTabId(), {
+    const response = await chrome.tabs.sendMessage((await activeTab()).id, {
       type: 'manicapt:captureControl',
       action,
     });
@@ -69,29 +98,41 @@ async function sendControl(action) {
   }
 }
 
+// --- buttons ---
+
 document.getElementById('find').addEventListener('click', () => {
-  run('manicapt:findReviews', (response) => {
-    statusEl.textContent = `Found ${response.count} review blocks`;
-    namesEl.textContent = response.names.join('\n');
+  run({ type: 'manicapt:findReviews' }, (response) => {
+    if (response.outlined) {
+      statusEl.textContent = `Found ${response.count} review blocks (outlined)`;
+      namesEl.textContent = response.names.join('\n');
+    } else {
+      statusEl.textContent = `Outlines removed (${response.count} blocks)`;
+    }
   });
 });
 
 document.getElementById('loadAll').addEventListener('click', () => {
   statusEl.textContent = 'Scrolling…';
-  run('manicapt:loadAllReviews', (response) => {
-    statusEl.textContent = `All reviews loaded: ${response.count} (${response.expanded} expanded)`;
-  });
+  run(
+    { type: 'manicapt:loadAllReviews', scrollWait: setting('scrollWait') },
+    (response) => {
+      statusEl.textContent = `All reviews loaded: ${response.count} (${response.expanded} expanded)`;
+    },
+  );
 });
 
 document.getElementById('capture').addEventListener('click', () => {
   statusEl.textContent = 'Capturing…';
   showControls(true);
-  run('manicapt:captureAll', (response) => {
-    statusEl.textContent = `${response.stopped ? 'Stopped' : 'Captured'} ${response.captured} / ${response.total}`;
-    if (response.warnings.length) {
-      namesEl.textContent = response.warnings.join('\n');
-    }
-  });
+  run(
+    { type: 'manicapt:captureAll', captureDelay: setting('captureDelay') },
+    (response) => {
+      statusEl.textContent = `${response.stopped ? 'Stopped' : 'Captured'} ${response.captured} / ${response.total}`;
+      if (response.warnings.length) {
+        namesEl.textContent = response.warnings.join('\n');
+      }
+    },
+  );
 });
 
 pauseBtn.addEventListener('click', async () => {
