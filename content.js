@@ -108,6 +108,66 @@
     return count;
   }
 
+  async function captureAllReviews(reportProgress) {
+    const blocks = findReviewBlocks();
+    if (blocks.length === 0) {
+      throw new Error('No review blocks on the page — open the Ulasan tab first.');
+    }
+
+    // Clear any red outlines from "Find reviews" so they don't end up in
+    // the screenshots.
+    for (const block of blocks) {
+      block.el.style.outline = '';
+    }
+
+    const dpr = window.devicePixelRatio;
+    const pad = Math.max(2, String(blocks.length).length);
+    const warnings = [];
+    let captured = 0;
+
+    for (let i = 0; i < blocks.length; i++) {
+      reportProgress(`Capturing ${i + 1} / ${blocks.length}…`);
+
+      blocks[i].el.scrollIntoView({ block: 'center' });
+      await sleep(400); // let the panel finish rendering before measuring
+
+      // Measure at capture time — heights changed after expansion. Clamp
+      // to the viewport: a block taller than the window can only have its
+      // visible part captured (stitching is out of scope for v1).
+      const r = blocks[i].el.getBoundingClientRect();
+      const x = Math.max(r.left, 0);
+      const y = Math.max(r.top, 0);
+      const width = Math.min(r.right, window.innerWidth) - x;
+      const height = Math.min(r.bottom, window.innerHeight) - y;
+
+      if (width <= 0 || height <= 0) {
+        warnings.push(`review ${i + 1}: not visible after scroll — skipped`);
+        continue;
+      }
+      if (height < r.height - 1) {
+        warnings.push(`review ${i + 1}: taller than the viewport — captured visible part only`);
+      }
+
+      const response = await chrome.runtime.sendMessage({
+        type: 'manicapt:capture',
+        rect: { x, y, width, height },
+        dpr,
+        filename: `reviews/review_${String(i + 1).padStart(pad, '0')}.png`,
+      });
+
+      if (response && response.ok) {
+        captured++;
+      } else {
+        warnings.push(`review ${i + 1}: ${response ? response.error : 'no response from background'}`);
+      }
+
+      await sleep(650); // stay under captureVisibleTab's ~2 calls/second limit
+    }
+
+    if (warnings.length) console.warn('[manicapt] capture warnings:', warnings);
+    return { captured, total: blocks.length, warnings };
+  }
+
   function reportProgress(text) {
     // The popup may be closed mid-run; dropped messages are fine.
     chrome.runtime.sendMessage({ type: 'manicapt:progress', text }).catch(() => {});
@@ -147,6 +207,28 @@
         })
         .finally(() => {
           window.__manicaptScrolling = false;
+        });
+      return true; // keep the message channel open for the async response
+    }
+
+    if (message.type === 'manicapt:captureAll') {
+      if (window.__manicaptCapturing) {
+        sendResponse({ error: 'Already capturing — wait for it to finish.' });
+        return;
+      }
+      window.__manicaptCapturing = true;
+
+      captureAllReviews(reportProgress)
+        .then((result) => {
+          console.log(`[manicapt] captured ${result.captured} / ${result.total}`);
+          sendResponse(result);
+        })
+        .catch((err) => {
+          console.error('[manicapt]', err);
+          sendResponse({ error: err.message });
+        })
+        .finally(() => {
+          window.__manicaptCapturing = false;
         });
       return true; // keep the message channel open for the async response
     }

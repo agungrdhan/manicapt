@@ -6,5 +6,12 @@
   "action": {
     "default_popup": "popup.html"
   },
-  "permissions": ["activeTab", "scripting"]
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": ["activeTab", "scripting", "downloads", "tabs"],
+  "host_permissions": [
+    "https://www.google.com/*",
+    "https://www.google.co.id/*"
+  ]
 }

@@ -56,6 +56,16 @@ document.getElementById('expand').addEventListener('click', () => {
   });
 });
 
+document.getElementById('capture').addEventListener('click', () => {
+  statusEl.textContent = 'Capturing…';
+  run('manicapt:captureAll', (response) => {
+    statusEl.textContent = `Captured ${response.captured} / ${response.total}`;
+    if (response.warnings.length) {
+      namesEl.textContent = response.warnings.join('\n');
+    }
+  });
+});
+
 chrome.runtime.onMessage.addListener((message) => {
   if (message.type === 'manicapt:progress') {
     statusEl.textContent = message.text;
