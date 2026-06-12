@@ -46,6 +46,7 @@
 <body>
   <button id="find">Find reviews</button>
   <button id="loadAll" style="margin-top: 6px;">Load &amp; expand reviews</button>
+  <button id="resumeLoad" style="margin-top: 6px; display: none;">Resume loading</button>
   <button id="capture" style="margin-top: 6px;">Capture all</button>
   <div id="controls" style="display: none; gap: 6px; margin-top: 6px;">
     <button id="pause">Pause</button>
@@ -54,6 +55,7 @@
   <div id="settings">
     <label>Scroll wait (ms) <input id="scrollWait" type="number" min="200" step="100"></label>
     <label>Capture delay (ms) <input id="captureDelay" type="number" min="300" step="50"></label>
+    <label>Start capture at # <input id="captureStart" type="number" min="1" step="1" value="1"></label>
   </div>
   <div id="status"></div>
   <div id="names"></div>

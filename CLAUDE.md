@@ -44,10 +44,15 @@ manicapt/
 - Child elements (e.g. the ⋮ menu button) can repeat the same `data-review-id` — deduplicate by ID and keep only the outermost element (one whose ancestors have no `data-review-id`).
 - Do NOT rely on Google's obfuscated class names (like `jftiEf`) as the main anchor — they change between deployments. Class names may be used only as commented fallbacks.
 
-### The scrollable reviews panel
+### The scrollable reviews panel (and surviving 8,000-review lists)
 - Reviews live inside a scrollable `<div>` panel (the left-side feed on desktop Maps), NOT the window. Find it by walking up from a review block to the first ancestor with computed `overflow-y: auto|scroll` and `scrollHeight > clientHeight`.
-- Lazy loading: scroll the panel to the bottom repeatedly (`panel.scrollTop = panel.scrollHeight`), wait ~800ms, re-count review blocks. Stop when the count is stable across **5** consecutive attempts (~4s — 2–3 proved too trigger-happy on slow loads), with a 1000-iteration safety cap.
-- **Expansion happens during the scroll loop** ("Load & expand reviews" button): while waiting for each batch, click the expand buttons already in the DOM, tracked in a `Set` so no button is ever clicked twice (some toggle back to collapsed). A final sweep catches stragglers from the last batch.
+- Lazy loading: scroll the panel to the bottom repeatedly (`panel.scrollTop = panel.scrollHeight`), re-count review blocks. Batches arrive ~10 at a time and **get slower the deeper the list goes**, so:
+  - **Target count**: parse the business total ("8.006 ulasan" / "8,006 reviews") from the page — take the *largest* match (reviewer subtitles contain small "3 ulasan" counts). Finish when reached; report "N of ~target" when not.
+  - **Dynamic pace**: adapt the wait to the observed time between batches (EMA, floored at the user's Scroll-wait setting, capped 5s).
+  - **Un-stick nudges**: when the panel is pinned at the bottom, re-assigning `scrollTop` fires no scroll event and the lazy loader stalls. Cycle escalating moves — a few screens up, jump to top, re-center the last block — each followed by a return to the bottom.
+  - **Stall budget**: declare "no more reviews" only after 45–75s (scaled to pace) of zero growth, nudges included. Iteration cap 5000 as a runaway brake.
+  - **Resumable by construction**: loaded blocks stay in the DOM, so re-running the loader continues from the current count. The popup offers **Resume loading** after a stuck/stopped run; the loop first scrolls the last loaded block into view (this also makes "un-stick it by scrolling manually, then resume" work).
+- **Expansion happens during the scroll loop** ("Load & expand reviews" button): each iteration scans only newly arrived blocks (full rescans of thousands of blocks made the loop crawl), tracked in a `Set` so no button is clicked twice; buttons with `aria-expanded="true"` are skipped so re-runs can't collapse what a previous run expanded. A full final sweep catches stragglers.
 
 ### Expanding truncated reviews
 - Primary match: `button` whose `jsaction` contains `review.expandReview` (Google's own handler hook, language-independent).
@@ -62,7 +67,10 @@ manicapt/
   3. Service workers have no `URL.createObjectURL` — convert the cropped blob to a base64 data URL in chunks (spreading a whole Uint8Array into `String.fromCharCode` overflows the call stack), then `chrome.downloads.download()` into `reviews/`.
 - **Rate limit:** Chrome throttles `captureVisibleTab` to ~2 calls/second. The content script sleeps 650ms between blocks; the background additionally catches `MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND`, waits 1s, and retries once.
 - **Tall reviews** (block + padding > viewport − 240px, the floating panel header zone): captured in **one piece** via `chrome.debugger` — attach, `Emulation.setDeviceMetricsOverride` to a viewport tall enough for the whole block (cap 8000px), re-measure, `Page.captureScreenshot` clipped to the block at `scale: dpr`, then restore and detach. No stitching needed. On any failure it falls back to capturing the visible part and adds a warning. Expect the "started debugging" banner and a visible page jump during these.
-- **Pause / Resume / Stop:** the popup sends `manicapt:captureControl`; the capture loop checks `window.__manicaptCaptureState` between blocks (≤ ~1s latency). State lives in the page, so controls survive the popup closing and reopening. A stopped run keeps everything already downloaded.
+- **Pause / Resume / Stop — both jobs:** the popup sends `manicapt:captureControl`; the content script routes it to whichever job is active (capture first, else load). Loops check their state flag between iterations. State lives in the page, so controls survive the popup closing and reopening; **paused jobs heartbeat a progress message every ~2.5s** so a reopened popup shows the right controls and label. A stopped run keeps everything already downloaded/loaded.
+- **Interleaving:** starting one job while the other is *actively* running is rejected ("pause or stop it first" — two loops would fight over the scrollbar), but while one is **paused** the main buttons unlock and the other may run. Canonical flow: pause a long load → Capture all the loaded blocks → Resume the load → finish → capture the rest.
+- **Capture ranges:** the popup's "Start capture at #" field (default 1) makes a second pass skip already-captured reviews; PNG numbering stays global. Partial captures (range start, or stopped early) download a **range-tagged CSV** (`reviews_<slug>_0001-5278.csv`); only a complete single pass uses the plain name.
+- Scrolling past reviews containing videos can autoplay them, which hijacks the OS media session (pauses the user's music/YouTube elsewhere). Pause/stop releases it; muting the site helps.
 
 ### Manifest essentials
 - `"manifest_version": 3`
@@ -90,7 +98,8 @@ manicapt/
 
 ## UX behavior
 
-- Current popup: **Find reviews** (count + names list + red outlines — visual confirmation), **Load & expand reviews** (combined scroll + expand with live progress), **Capture all** (live "Capturing 7 / 32…" progress; Pause/Resume and Stop buttons appear while running).
+- Current popup: **Find reviews** (count + names list + red outline toggle), **Load & expand reviews** (combined scroll + expand with live progress, target-aware "5278 / 8006 — pace 2.4s"), **Resume loading** (appears after a stuck/stopped load), **Capture all** (live progress). Pause/Resume + Stop controls appear while either job runs. Settings: Scroll wait, Capture delay (persisted), Start capture at # (per-popup).
+- Reloading the extension while a loop is running orphans it — Stop first, reload, then Resume loading (loaded blocks survive in the DOM).
 - Outlines are drawn by "Find reviews" and automatically cleared before capturing so they never appear in screenshots. (A true outline *toggle* is Phase 6 polish.)
 - Errors surface in the popup with real messages (page-side exceptions are caught and forwarded) — never fail silently, including the "not on a Maps page" case.
 - Planned for Phase 6: filenames `review_<NN>_<reviewer-name-slug>.png` (sanitize: lowercase, ASCII, dashes, max ~30 chars; fall back to index only), business-name subfolder, delay tuning controls.

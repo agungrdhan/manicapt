@@ -313,23 +313,40 @@
     return null;
   }
 
-  function findExpandButtons() {
-    // Prefer the jsaction hook (stable across languages); fall back to the
-    // button label for older/translated variants.
-    const labels = new Set(['lainnya', 'selengkapnya', 'more', 'see more']);
+  // Prefer the jsaction hook (stable across languages); fall back to the
+  // button label for older/translated variants.
+  const EXPAND_LABELS = new Set(['lainnya', 'selengkapnya', 'more', 'see more']);
+
+  function findExpandButtons(blocks) {
     const buttons = [];
-    for (const block of findReviewBlocks()) {
+    for (const block of blocks) {
       for (const btn of block.el.querySelectorAll('button')) {
+        // Already-expanded toggles must not be clicked again (a repeat
+        // "Load & expand" run would collapse them).
+        if (btn.getAttribute('aria-expanded') === 'true') continue;
         const jsaction = btn.getAttribute('jsaction') || '';
         const text = btn.textContent.trim().toLowerCase();
         // 'review.expand' covers both expandReview (review text) and
         // expandOwnerResponse (truncated owner replies).
-        if (jsaction.includes('review.expand') || labels.has(text)) {
+        if (jsaction.includes('review.expand') || EXPAND_LABELS.has(text)) {
           buttons.push(btn);
         }
       }
     }
     return buttons;
+  }
+
+  function expectedReviewCount() {
+    // The business total ("8.006 ulasan" / "8,006 reviews") appears in the
+    // rating summary. Reviewer subtitles also contain small counts
+    // ("Local Guide · 3 ulasan"), so take the largest match on the page.
+    const matches = document.body.innerText.matchAll(/([\d.,]+)\s+(ulasan|reviews)\b/gi);
+    let best = null;
+    for (const m of matches) {
+      const n = parseInt(m[1].replace(/[.,]/g, ''), 10);
+      if (Number.isFinite(n) && (!best || n > best)) best = n;
+    }
+    return best;
   }
 
   async function loadAllReviews(reportProgress, scrollWait) {
@@ -343,55 +360,154 @@
       throw new Error('Could not find the scrollable review panel.');
     }
 
+    // The page's own review total ("8.006 ulasan") tells us when we're
+    // actually done, instead of guessing from a quiet network.
+    const target = expectedReviewCount();
+
+    // Start from the last loaded block, not wherever the panel happens to
+    // be — this is what makes "Resume loading" continue a previous run
+    // (including after the user un-stuck the loader by scrolling manually).
+    blocks[blocks.length - 1].el.scrollIntoView({ block: 'center' });
+    await sleep(300);
+
     // Expand-as-we-go: while waiting for the next batch of reviews to
-    // load, click "Lainnya" on the ones already in the DOM. The Set makes
+    // load, click "Lainnya" on the ones already in the DOM. Only blocks
+    // beyond the last scan are checked — rescanning thousands of earlier
+    // blocks every iteration is what made huge lists crawl. The Set makes
     // sure a button is never clicked twice (in case it toggles back).
     const clicked = new Set();
-    const expandNew = () => {
-      for (const btn of findExpandButtons()) {
+    let scanned = 0;
+    const expandNew = (rescanAll = false) => {
+      const current = findReviewBlocks();
+      const from = rescanAll ? 0 : Math.max(0, scanned - 2); // small overlap for the batch boundary
+      for (const btn of findExpandButtons(current.slice(from))) {
         if (!clicked.has(btn)) {
           btn.click();
           clicked.add(btn);
         }
       }
+      scanned = current.length;
+      return current.length;
     };
 
     let count = blocks.length;
-    let stagnant = 0;
+    let lastGrowth = Date.now();
+    // Google serves batches slower the deeper the list goes, so the wait
+    // adapts to the observed time between batches instead of staying at
+    // the user's base setting (which acts as the floor).
+    let dynamicWait = wait;
+    let nudges = 0;
 
-    // Stop after 5 checks without growth (~4s at the default wait); the
-    // iteration cap is a safety net so a page with thousands of reviews
-    // can't run forever.
-    for (let i = 0; i < 1000 && stagnant < 5; i++) {
+    window.__manicaptLoadState = 'running';
+
+    // Reviews arrive ~10 per batch, so thousands of reviews need
+    // thousands of iterations — the cap is only a runaway brake.
+    for (let i = 0; i < 5000; i++) {
+      // Pause/stop are set by the popup via 'manicapt:captureControl';
+      // checked between iterations, so reacting can take a few seconds.
+      if (window.__manicaptLoadState === 'paused') {
+        // Heartbeat keeps any popup (even one opened later) showing the
+        // paused state, and tells it the main buttons may be unlocked.
+        let beat = 0;
+        while (window.__manicaptLoadState === 'paused') {
+          if (beat % 8 === 0) {
+            reportProgress(
+              `Load paused — ${count}${target ? ' / ' + target : ''} reviews loaded. You can Capture all now.`,
+              true,
+              true,
+            );
+          }
+          beat++;
+          await sleep(300);
+        }
+        lastGrowth = Date.now(); // paused time must not count as a stall
+      }
+      if (window.__manicaptLoadState === 'stopped') break;
+
       expandNew();
       panel.scrollTop = panel.scrollHeight;
-      await sleep(wait);
+      await sleep(dynamicWait);
 
       const newCount = findReviewBlocks().length;
       if (newCount > count) {
+        const interval = Date.now() - lastGrowth;
+        dynamicWait = Math.min(
+          5000,
+          Math.max(wait, Math.round(dynamicWait * 0.7 + interval * 0.3)),
+        );
         count = newCount;
-        stagnant = 0;
-      } else {
-        stagnant++;
+        lastGrowth = Date.now();
+        nudges = 0;
       }
-      reportProgress(`Loading… ${count} reviews, ${clicked.size} expanded`);
+      if (target && count >= target) break;
+
+      const stalledFor = Date.now() - lastGrowth;
+      if (stalledFor > dynamicWait * 2) {
+        // Google's lazy loader can stop reacting when the panel is already
+        // pinned at the bottom (re-assigning scrollTop fires no scroll
+        // event). Cycle through escalating un-stick moves, each followed
+        // by a return to the bottom.
+        nudges++;
+        reportProgress(
+          `Stuck at ${count}${target ? ' / ' + target : ''} — un-sticking, attempt ${nudges}…`,
+          true,
+        );
+        if (nudges % 3 === 1) {
+          panel.scrollTop = Math.max(0, panel.scrollHeight - panel.clientHeight * 3);
+        } else if (nudges % 3 === 2) {
+          panel.scrollTop = 0;
+        } else {
+          const last = findReviewBlocks().at(-1);
+          if (last) last.el.scrollIntoView({ block: 'center' });
+        }
+        await sleep(500);
+        panel.scrollTop = panel.scrollHeight;
+      }
+
+      // Conclude "no more reviews" only after a long true stall, scaled
+      // to the observed pace (45-75s), nudges included.
+      if (stalledFor > Math.max(45000, dynamicWait * 15)) break;
+
+      reportProgress(
+        `Loading… ${count}${target ? ' / ' + target : ''} reviews, ${clicked.size} expanded` +
+          (dynamicWait > wait ? ` — pace ${(dynamicWait / 1000).toFixed(1)}s` : ''),
+        true,
+      );
     }
 
-    // Final sweep for buttons that arrived with the last batch.
-    expandNew();
+    // Final sweep over every block for buttons that arrived late.
+    expandNew(true);
     await sleep(400);
-    expandNew();
+    expandNew(true);
 
-    return { count, expanded: clicked.size };
+    const stopped = window.__manicaptLoadState === 'stopped';
+    window.__manicaptLoadState = null;
+
+    // stalled = gave up short of the page's own total; the popup offers
+    // Resume loading for both the stalled and the stopped case.
+    return {
+      count,
+      expanded: clicked.size,
+      target,
+      stopped,
+      stalled: Boolean(target && count < target),
+    };
   }
 
-  async function captureAllReviews(reportProgress, captureDelay) {
+  async function captureAllReviews(reportProgress, captureDelay, startIndex) {
     // Floor of 300ms even if the user tunes lower — below that the
     // captureVisibleTab throttle rejects most calls.
     const delay = Math.max(Number(captureDelay) || 650, 300);
     const blocks = findReviewBlocks();
     if (blocks.length === 0) {
       throw new Error('No review blocks on the page — open the Ulasan tab first.');
+    }
+
+    // "Start capture at #" lets a second pass skip reviews already
+    // captured before more were loaded; numbering stays global.
+    const start = Math.max(1, Math.floor(Number(startIndex) || 1));
+    if (start > blocks.length) {
+      throw new Error(`Start index ${start} is beyond the ${blocks.length} loaded reviews.`);
     }
 
     // Clear any red outlines from "Find reviews" so they don't end up in
@@ -408,21 +524,27 @@
     const warnings = [];
     const rows = [];
     let captured = 0;
+    let lastProcessed = start - 1;
 
     window.__manicaptCaptureState = 'running';
 
-    for (let i = 0; i < blocks.length; i++) {
+    for (let i = start - 1; i < blocks.length; i++) {
       // Pause/stop are set by the popup via 'manicapt:captureControl';
       // checked between blocks, so reacting can take up to ~1s.
       if (window.__manicaptCaptureState === 'paused') {
-        reportProgress(`Paused — ${captured} / ${blocks.length} captured`, true);
+        let beat = 0;
         while (window.__manicaptCaptureState === 'paused') {
+          if (beat % 8 === 0) {
+            reportProgress(`Capture paused — ${captured} / ${blocks.length} captured`, true, true);
+          }
+          beat++;
           await sleep(300);
         }
       }
       if (window.__manicaptCaptureState === 'stopped') break;
 
       reportProgress(`Capturing ${i + 1} / ${blocks.length}…`, true);
+      lastProcessed = i + 1;
 
       blocks[i].el.scrollIntoView({ block: 'center' });
       await sleep(400); // let the panel finish rendering before measuring
@@ -497,13 +619,19 @@
     window.__manicaptCaptureState = null;
 
     // Download the CSV for whatever was processed — a stopped run still
-    // gets rows for the reviews it captured.
+    // gets rows for the reviews it captured. Partial runs (range capture
+    // or stopped early) get a range-tagged filename so multiple passes
+    // over one business don't look interchangeable.
     let csvSaved = false;
     if (rows.length > 0) {
+      const partial = stopped || start > 1 || lastProcessed < blocks.length;
+      const rangeTag = partial
+        ? `_${String(start).padStart(pad, '0')}-${String(lastProcessed).padStart(pad, '0')}`
+        : '';
       const csvResponse = await chrome.runtime.sendMessage({
         type: 'manicapt:downloadCsv',
         csv: buildCsv(rows),
-        filename: `${folder}/reviews_${slug || 'export'}.csv`,
+        filename: `${folder}/reviews_${slug || 'export'}${rangeTag}.csv`,
       });
       if (csvResponse && csvResponse.ok) csvSaved = true;
       else warnings.push(`CSV: ${csvResponse ? csvResponse.error : 'no response from background'}`);
@@ -517,10 +645,13 @@
     return { captured, total: blocks.length, warnings, stopped, csvSaved };
   }
 
-  function reportProgress(text, capturing = false) {
+  function reportProgress(text, capturing = false, paused = false) {
     // The popup may be closed mid-run; dropped messages are fine. The
-    // `capturing` flag tells the popup whether to show pause/stop buttons.
-    chrome.runtime.sendMessage({ type: 'manicapt:progress', text, capturing }).catch(() => {});
+    // `capturing` flag tells the popup whether to show pause/stop buttons;
+    // `paused` unlocks the main buttons so jobs can interleave.
+    chrome.runtime
+      .sendMessage({ type: 'manicapt:progress', text, capturing, paused })
+      .catch(() => {});
   }
 
   function handleMessage(message, sender, sendResponse) {
@@ -547,6 +678,12 @@
         sendResponse({ error: 'Already scrolling — wait for it to finish.' });
         return;
       }
+      // Interleaving is only safe when the other job is paused — two live
+      // loops would fight over the same scrollbar.
+      if (window.__manicaptCapturing && window.__manicaptCaptureState !== 'paused') {
+        sendResponse({ error: 'Capture is running — pause or stop it first.' });
+        return;
+      }
       window.__manicaptScrolling = true;
 
       loadAllReviews(reportProgress, message.scrollWait)
@@ -569,9 +706,15 @@
         sendResponse({ error: 'Already capturing — wait for it to finish.' });
         return;
       }
+      // Interleaving is only safe when the other job is paused — two live
+      // loops would fight over the same scrollbar.
+      if (window.__manicaptScrolling && window.__manicaptLoadState !== 'paused') {
+        sendResponse({ error: 'Loading is running — pause or stop it first.' });
+        return;
+      }
       window.__manicaptCapturing = true;
 
-      captureAllReviews(reportProgress, message.captureDelay)
+      captureAllReviews(reportProgress, message.captureDelay, message.startIndex)
         .then((result) => {
           console.log(`[manicapt] captured ${result.captured} / ${result.total}`);
           sendResponse(result);
@@ -612,13 +755,19 @@
     }
 
     if (message.type === 'manicapt:captureControl') {
-      if (!window.__manicaptCapturing) {
-        sendResponse({ error: 'No capture in progress.' });
+      // Controls whichever long job is running — capture or load.
+      const stateKey = window.__manicaptCapturing
+        ? '__manicaptCaptureState'
+        : window.__manicaptScrolling
+          ? '__manicaptLoadState'
+          : null;
+      if (!stateKey) {
+        sendResponse({ error: 'Nothing is running.' });
         return;
       }
-      if (message.action === 'pause') window.__manicaptCaptureState = 'paused';
-      if (message.action === 'resume') window.__manicaptCaptureState = 'running';
-      if (message.action === 'stop') window.__manicaptCaptureState = 'stopped';
+      if (message.action === 'pause') window[stateKey] = 'paused';
+      if (message.action === 'resume') window[stateKey] = 'running';
+      if (message.action === 'stop') window[stateKey] = 'stopped';
       sendResponse({ ok: true });
       return;
     }

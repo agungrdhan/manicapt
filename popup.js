@@ -2,7 +2,10 @@ const statusEl = document.getElementById('status');
 const namesEl = document.getElementById('names');
 const controlsEl = document.getElementById('controls');
 const pauseBtn = document.getElementById('pause');
-const mainButtons = ['find', 'loadAll', 'capture'].map((id) => document.getElementById(id));
+const resumeBtn = document.getElementById('resumeLoad');
+const mainButtons = ['find', 'loadAll', 'resumeLoad', 'capture'].map((id) =>
+  document.getElementById(id),
+);
 
 let paused = false;
 
@@ -111,21 +114,42 @@ document.getElementById('find').addEventListener('click', () => {
   });
 });
 
-document.getElementById('loadAll').addEventListener('click', () => {
+function startLoad() {
   statusEl.textContent = 'Scrolling…';
+  resumeBtn.style.display = 'none';
+  showControls(true);
   run(
     { type: 'manicapt:loadAllReviews', scrollWait: setting('scrollWait') },
     (response) => {
-      statusEl.textContent = `All reviews loaded: ${response.count} (${response.expanded} expanded)`;
+      const ofTarget = response.target ? ` of ~${response.target}` : '';
+      const tally = `${response.count}${ofTarget} (${response.expanded} expanded)`;
+      if (response.stopped) {
+        statusEl.textContent = `Stopped at ${tally}. Click Resume loading to continue.`;
+        resumeBtn.style.display = 'block';
+      } else if (response.stalled) {
+        statusEl.textContent =
+          `Stuck at ${tally}. Scroll the reviews panel manually until new ` +
+          'reviews appear, then click Resume loading.';
+        resumeBtn.style.display = 'block';
+      } else {
+        statusEl.textContent = `All reviews loaded: ${tally}`;
+      }
     },
   );
-});
+}
+
+document.getElementById('loadAll').addEventListener('click', startLoad);
+resumeBtn.addEventListener('click', startLoad);
 
 document.getElementById('capture').addEventListener('click', () => {
   statusEl.textContent = 'Capturing…';
   showControls(true);
   run(
-    { type: 'manicapt:captureAll', captureDelay: setting('captureDelay') },
+    {
+      type: 'manicapt:captureAll',
+      captureDelay: setting('captureDelay'),
+      startIndex: Number(document.getElementById('captureStart').value) || 1,
+    },
     (response) => {
       const csvNote = response.csvSaved ? ' — CSV saved' : '';
       statusEl.textContent = `${response.stopped ? 'Stopped' : 'Captured'} ${response.captured} / ${response.total}${csvNote}`;
@@ -152,7 +176,17 @@ chrome.runtime.onMessage.addListener((message) => {
   if (message.type === 'manicapt:progress') {
     statusEl.textContent = message.text;
     // Keeps the controls in sync even if the popup was closed and
-    // reopened mid-capture.
-    showControls(Boolean(message.capturing));
+    // reopened mid-run (jobs heartbeat while paused).
+    controlsEl.style.display = message.capturing ? 'flex' : 'none';
+    if (message.capturing) {
+      paused = Boolean(message.paused);
+      pauseBtn.textContent = paused ? 'Resume' : 'Pause';
+      // While a job is paused the main buttons unlock, so another job
+      // can interleave (e.g. capture while loading is paused).
+      mainButtons.forEach((b) => (b.disabled = !paused));
+    } else {
+      paused = false;
+      pauseBtn.textContent = 'Pause';
+    }
   }
 });
