@@ -337,16 +337,15 @@
   }
 
   function expectedReviewCount() {
-    // The business total ("8.006 ulasan" / "8,006 reviews") appears in the
-    // rating summary. Reviewer subtitles also contain small counts
-    // ("Local Guide · 3 ulasan"), so take the largest match on the page.
-    const matches = document.body.innerText.matchAll(/([\d.,]+)\s+(ulasan|reviews)\b/gi);
-    let best = null;
-    for (const m of matches) {
-      const n = parseInt(m[1].replace(/[.,]/g, ''), 10);
-      if (Number.isFinite(n) && (!best || n > best)) best = n;
-    }
-    return best;
+    // The business total ("354 ulasan" / "354 reviews") is the FIRST such
+    // text inside the place panel — it sits in the rating summary, above
+    // the review list. Never take the largest match: reviewer subtitles
+    // ("Local Guide · 869 ulasan") can exceed the business's own total.
+    const main = document.querySelector('div[role="main"]') || document.body;
+    const m = main.innerText.match(/([\d.,]+)\s+(ulasan|reviews)\b/i);
+    if (!m) return null;
+    const n = parseInt(m[1].replace(/[.,]/g, ''), 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
   }
 
   async function loadAllReviews(reportProgress, scrollWait) {
@@ -381,7 +380,10 @@
       const current = findReviewBlocks();
       const from = rescanAll ? 0 : Math.max(0, scanned - 2); // small overlap for the batch boundary
       for (const btn of findExpandButtons(current.slice(from))) {
-        if (!clicked.has(btn)) {
+        // Full rescans ignore the Set: clicks can get silently lost on
+        // heavy pages (handler not attached yet), and a button that's
+        // still present and not aria-expanded is unexpanded by definition.
+        if (rescanAll || !clicked.has(btn)) {
           btn.click();
           clicked.add(btn);
         }
@@ -482,16 +484,20 @@
 
     const stopped = window.__manicaptLoadState === 'stopped';
     window.__manicaptLoadState = null;
+    const stalled = Boolean(target && count < target);
+
+    // Broadcast the final state: the loop can break before its last
+    // progress line prints (stale "538 / 545"), and the popup that
+    // started the run may be long closed.
+    reportProgress(
+      `${stopped ? 'Stopped' : stalled ? 'Stuck' : 'All reviews loaded'} — ` +
+        `${count}${target ? ' / ' + target : ''} reviews, ${clicked.size} expanded`,
+      false,
+    );
 
     // stalled = gave up short of the page's own total; the popup offers
     // Resume loading for both the stalled and the stopped case.
-    return {
-      count,
-      expanded: clicked.size,
-      target,
-      stopped,
-      stalled: Boolean(target && count < target),
-    };
+    return { count, expanded: clicked.size, target, stopped, stalled };
   }
 
   async function captureAllReviews(reportProgress, captureDelay, startIndex) {
@@ -548,6 +554,14 @@
 
       blocks[i].el.scrollIntoView({ block: 'center' });
       await sleep(400); // let the panel finish rendering before measuring
+
+      // Backstop for clicks lost during loading: if this block still has
+      // an unexpanded "Lainnya", expand it now, before the screenshot.
+      const stragglers = findExpandButtons([blocks[i]]);
+      if (stragglers.length > 0) {
+        for (const btn of stragglers) btn.click();
+        await sleep(300);
+      }
 
       // Measure at capture time — heights changed after expansion.
       const r = blocks[i].el.getBoundingClientRect();
