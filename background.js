@@ -56,6 +56,10 @@ async function captureAndDownload({ rect, dpr, filename }, windowId) {
 
   const canvas = new OffscreenCanvas(sw, sh);
   canvas.getContext('2d').drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw, sh);
+  bitmap.close(); // ImageBitmap holds a native pixel buffer the JS heap GC doesn't
+  // account for — over thousands of captures in one run, leaving these open
+  // balloons real memory far past what devtools shows, until something else
+  // (e.g. refocusing the window) asks for one more allocation than is left.
   const cropped = await canvas.convertToBlob({ type: 'image/png' });
 
   await chrome.downloads.download({
